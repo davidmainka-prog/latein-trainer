@@ -1,3 +1,7 @@
+# Aktueller Stand: 3.1
+
+[Aktuelle Bereitstellung und Passwortanmeldung](docs/UPGRADE-3.1.md). Diese Anleitung ersetzt die bisherigen Schritte zur dauerhaften Zugangscode-Anmeldung.
+
 # Latein Trainer 3.0 / kompatibler Übergang 2.1
 
 Installierbare Latein-Lernapp mit optionaler privater Klassenbibliothek. Die bisherige lokale App und ihr alter Worker funktionieren weiter, bis der neue Worker bewusst bereitgestellt wird.

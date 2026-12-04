@@ -1,4 +1,4 @@
-/* Latein Trainer 3.0. One private classroom per Worker / DB installation.
+/* Latein Trainer 3.1. One private classroom per Worker / DB installation.
  * Dashboard deployment: paste this whole module, bind existing DB and secrets.
  * No image or credential logging; request bodies must also be excluded in observability.
  */
@@ -16,6 +16,38 @@ const first = (env, sql, ...args) => statement(env, sql, ...args).first();
 const run = (env, sql, ...args) => statement(env, sql, ...args).run();
 const rows = async (env, sql, ...args) => (await statement(env, sql, ...args).all()).results;
 const aliasOK = a => typeof a === 'string' && /^[a-z0-9_-]{3,32}$/.test(a);
+// The Workers runtime caps WebCrypto PBKDF2 at 100k. A separate, mandatory
+// HMAC pepper protects password hashes if D1 alone is compromised. See SECURITY.md.
+const PASSWORD_ITERATIONS=100000;
+function passwordOK(password){return typeof password==='string'&&[...password].length>=15&&[...password].length<=128;}
+function requirePepper(env){if(typeof env.AUTH_PEPPER!=='string'||!/^[a-f0-9]{64}$/.test(env.AUTH_PEPPER))fail(503,'Passwortschutz noch nicht eingerichtet.');}
+async function passwordHash(env,password,salt){
+ requirePepper(env);
+ const key=await crypto.subtle.importKey('raw',encoder.encode(password),'PBKDF2',false,['deriveBits']);
+ const derived=await crypto.subtle.deriveBits({name:'PBKDF2',salt:encoder.encode(salt),iterations:PASSWORD_ITERATIONS,hash:'SHA-256'},key,256);
+ const pepper=await crypto.subtle.importKey('raw',encoder.encode(env.AUTH_PEPPER),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ return hex(await crypto.subtle.sign('HMAC',pepper,derived));
+}
+function same(a,b){if(typeof a!=='string'||typeof b!=='string'||a.length!==b.length)return false;let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0;}
+async function issueSession(env,u){
+ const token=secret();await run(env,'DELETE FROM lt3_sessions WHERE expires<?',Date.now());
+ await run(env,`INSERT INTO lt3_sessions(hash,user_id,expires)
+ SELECT ?,id,? FROM lt3_users WHERE id=? AND disabled=0 AND EXISTS(
+ SELECT 1 FROM lt31_credentials WHERE user_id=? AND version=? AND password_hash IS NOT NULL AND activation_hash IS NULL)`,
+ await digest(token),Date.now()+12*3600000,u.id,u.id,u.auth_version);
+ // No session can be created from a stale password check during a reset.
+ const valid=await first(env,'SELECT hash FROM lt3_sessions WHERE hash=?',await digest(token));
+ if(!valid)fail(409,'Zugang wurde zwischenzeitlich geändert. Bitte neu anmelden.');
+ return {token,profile:profile(u)};
+}
+function activationStatements(env,u,code,actor){return [
+ statement(env,`INSERT INTO lt31_credentials(user_id,activation_hash,activation_expires) VALUES(?,?,?)
+ ON CONFLICT(user_id) DO UPDATE SET password_hash=NULL,password_salt=NULL,activation_hash=excluded.activation_hash,
+ activation_expires=excluded.activation_expires,version=version+1`,u.id,code.hash,code.expires),
+ statement(env,"UPDATE lt3_users SET disabled=0,credential_hash='' WHERE id=?",u.id),
+ statement(env,'DELETE FROM lt3_sessions WHERE user_id=?',u.id),
+ statement(env,'INSERT INTO lt31_audit(id,actor,target,action,created_at) VALUES(?,?,?,?,?)',uuid(),actor,u.id,'activation-issued',Date.now())
+ ];}
 export function validLesson(l) {
  return !!(l && typeof l.id === 'string' && /^[a-zA-Z0-9_-]{1,90}$/.test(l.id) &&
  typeof l.title === 'string' && l.title.trim() && l.title.length <= 200 && typeof l.source === 'string' && l.source.length <= 20000 &&
@@ -49,8 +81,9 @@ async function rate(env, key, max, seconds) {
 async function authenticate(req,env) {
  const token=req.headers.get('Authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
  if(!token)fail(401,'Bitte anmelden.');
- const u=await first(env,`SELECT u.* FROM lt3_users u JOIN lt3_sessions s ON s.user_id=u.id
- WHERE s.hash=? AND s.expires>? AND u.disabled=0`,await digest(token),Date.now());
+ const u=await first(env,`SELECT u.*,c.version AS auth_version FROM lt3_users u JOIN lt3_sessions s ON s.user_id=u.id
+ JOIN lt31_credentials c ON c.user_id=u.id
+ WHERE s.hash=? AND s.expires>? AND u.disabled=0 AND c.password_hash IS NOT NULL AND c.activation_hash IS NULL`,await digest(token),Date.now());
  if(!u)fail(401,'Anmeldung abgelaufen. Bitte erneut anmelden.');return u;
 }
 const profile=u=>({id:u.id,alias:u.alias,role:u.role});
@@ -73,54 +106,107 @@ export default {async fetch(req,env) {
   if(origin&&origin!==ORIGIN)fail(403,'Herkunft nicht erlaubt.');
   if(req.method==='OPTIONS')return new Response(null,{status:204,headers});
   const path=new URL(req.url).pathname, method=req.method;
-  if(path==='/'&&method==='GET')return reply({service:'Latein Trainer API',version:'3.0',classroom:true});
-  if(path==='/v3/capabilities'&&method==='GET')return reply({version:3,classroom:true});
+  if(path==='/'&&method==='GET')return reply({service:'Latein Trainer API',version:'3.1',classroom:true});
+  if(path==='/v3/capabilities'&&method==='GET')return reply({version:3,classroom:true,auth:'password-v1'});
   if(path==='/auth'||path==='/generate')fail(426,'Bitte App aktualisieren und mit einem Nutzerprofil anmelden.');
   if(!env.DB)fail(503,'Datenbank nicht eingerichtet.');
-  if((path==='/v3/login'||path==='/v3/bootstrap')&&method==='POST') {
+  if(['/v3/login','/v3/bootstrap','/v3/activate','/v3/recover'].includes(path)&&method==='POST') {
    const ip=await digest(req.headers.get('CF-Connecting-IP')||'unknown');
    await rate(env,'login:'+ip,15,900);
    const b=await body(req);
    if(path==='/v3/bootstrap') {
-    if(env.BOOTSTRAP_ENABLED!=='true'||!env.FAMILY_TOKEN||typeof b.familyToken!=='string'||await digest(b.familyToken)!==await digest(env.FAMILY_TOKEN))fail(403,'Einrichtung nicht freigeschaltet.');
+    if(env.BOOTSTRAP_ENABLED!=='true'||!env.FAMILY_TOKEN||typeof b.familyToken!=='string'||!same(await digest(b.familyToken),await digest(env.FAMILY_TOKEN)))fail(403,'Einrichtung nicht freigeschaltet.');
+    requirePepper(env);
     if(!aliasOK(b.alias))fail(400,'Pseudonym: 3–32 kleine Buchstaben, Ziffern, _ oder -.');
-    const code=secret(), id=uuid();
-    // Single guarded INSERT prevents concurrent first-admin creation.
-    const result=await run(env,`INSERT INTO lt3_users(id,alias,role,credential_hash,created_at)
-     SELECT ?,?,'admin',?,? WHERE NOT EXISTS(SELECT 1 FROM lt3_users)`,id,b.alias,await digest(code),Date.now());
-    if(!result.meta.changes)fail(409,'Einrichtung bereits abgeschlossen.');
-    return reply({profile:{id,alias:b.alias,role:'admin'},code},201);
+    const code=secret(),id=uuid(),expires=Date.now()+604800000;
+    const result=await env.DB.batch([
+     statement(env,`INSERT INTO lt3_users(id,alias,role,credential_hash,created_at)
+      SELECT ?,?,'admin','',? WHERE NOT EXISTS(SELECT 1 FROM lt3_users)`,id,b.alias,Date.now()),
+     statement(env,`INSERT INTO lt31_credentials(user_id,activation_hash,activation_expires)
+      SELECT id,?,? FROM lt3_users WHERE id=?`,await digest(code),expires,id)
+    ]);
+    if(!result[0].meta.changes)fail(409,'Einrichtung bereits abgeschlossen.');
+    return reply({profile:{id,alias:b.alias,role:'admin'},code,expires},201);
    }
-   if(!aliasOK(b.alias)||typeof b.code!=='string'||!/^[a-f0-9]{64}$/.test(b.code))fail(401,'Pseudonym oder Zugangscode ungültig.');
+   if(path==='/v3/recover') {
+    // Recovery is separate from application roles, disabled by default, and one-use per owner secret.
+    if(env.RECOVERY_ENABLED!=='true'||!env.RECOVERY_TOKEN||!/^[a-f0-9]{64}$/.test(env.RECOVERY_TOKEN)||
+      typeof b.recoveryToken!=='string'||!same(await digest(b.recoveryToken),await digest(env.RECOVERY_TOKEN)))fail(403,'Wiederherstellung nicht freigeschaltet oder Schlüssel ungültig.');
+    if(!aliasOK(b.alias))fail(400,'Pseudonym erforderlich.');
+    const target=await first(env,"SELECT * FROM lt3_users WHERE alias=? AND role='admin'",b.alias);
+    if(!target)fail(404,'Admin-Profil nicht gefunden.');
+    const recoveryHash=await digest(env.RECOVERY_TOKEN);
+    if(await first(env,'SELECT hash FROM lt31_recovery_used WHERE hash=?',recoveryHash))fail(409,'Wiederherstellungsschlüssel bereits verwendet. Im Dashboard erneuern.');
+    const code=secret(),expires=Date.now()+3600000;
+    // UNIQUE hash plus atomic batch prevents concurrent reuse of the recovery secret.
+    try{await env.DB.batch([
+     statement(env,'INSERT INTO lt31_recovery_used(hash,used_at) VALUES(?,?)',recoveryHash,Date.now()),
+     ...activationStatements(env,target,{hash:await digest(code),expires},'technical-owner')
+    ]);}catch(e){if(await first(env,'SELECT hash FROM lt31_recovery_used WHERE hash=?',recoveryHash))fail(409,'Wiederherstellungsschlüssel bereits verwendet.');throw e;}
+    return reply({profile:profile(target),code,expires});
+   }
+   if(!aliasOK(b.alias))fail(401,'Anmeldedaten ungültig.');
    await rate(env,'alias:'+await digest(b.alias),15,900);
-   const u=await first(env,'SELECT * FROM lt3_users WHERE alias=? AND disabled=0',b.alias);
-   if(!u||await digest(b.code)!==u.credential_hash)fail(401,'Pseudonym oder Zugangscode ungültig.');
-   const token=secret();
-   await run(env,'DELETE FROM lt3_sessions WHERE expires<?',Date.now());
-   await run(env,'INSERT INTO lt3_sessions(hash,user_id,expires) VALUES(?,?,?)',await digest(token),u.id,Date.now()+12*3600000);
-   return reply({token,profile:profile(u)});
+   requirePepper(env);
+   const u=await first(env,`SELECT u.*,c.password_hash,c.password_salt,c.activation_hash,c.activation_expires,c.version AS auth_version
+    FROM lt3_users u JOIN lt31_credentials c ON c.user_id=u.id WHERE u.alias=? AND u.disabled=0`,b.alias);
+   if(path==='/v3/activate') {
+    if(typeof b.code!=='string'||!/^[a-f0-9]{64}$/.test(b.code)||!u||!u.activation_hash||u.activation_expires<Date.now()||!same(await digest(b.code),u.activation_hash))fail(401,'Aktivierungscode ungültig, abgelaufen oder bereits verwendet.');
+    if(!passwordOK(b.password))fail(400,'Passwort: 15–128 Zeichen; zum Beispiel mehrere gut merkbare Wörter.');
+    const salt=secret(),hash=await passwordHash(env,b.password,salt);
+    const result=await run(env,`UPDATE lt31_credentials SET password_hash=?,password_salt=?,activation_hash=NULL,activation_expires=NULL,version=version+1
+     WHERE user_id=? AND activation_hash=? AND activation_expires>=? AND version=?`,hash,salt,u.id,u.activation_hash,Date.now(),u.auth_version);
+    if(!result.meta.changes)fail(409,'Code wurde bereits verwendet oder ersetzt.');
+    await run(env,"UPDATE lt3_users SET credential_hash='' WHERE id=?",u.id);
+    return reply({ok:true,profile:profile(u)});
+   }
+   if(!passwordOK(b.password))fail(401,'Pseudonym oder Passwort ungültig.');
+   // Do the expensive operation even for unknown accounts to reduce timing enumeration.
+   const hash=await passwordHash(env,b.password,u?.password_salt||'dummy-nonexistent-account-salt');
+   if(!u||!u.password_hash||u.activation_hash||!same(hash,u.password_hash))fail(401,'Pseudonym oder Passwort ungültig.');
+   return reply(await issueSession(env,u));
   }
   const u=await authenticate(req,env);
   if(path==='/v3/logout'&&method==='POST') {await run(env,'DELETE FROM lt3_sessions WHERE hash=?',await digest(req.headers.get('Authorization').slice(7)));return reply({ok:true});}
   if(path==='/v3/me'&&method==='GET')return reply({profile:profile(u),usage:await quota(env)});
   if(path==='/v3/users'&&method==='GET'){requireStaff(u);return reply({users:await rows(env,'SELECT id,alias,role,disabled FROM lt3_users ORDER BY alias')});}
+  if(path==='/v3/password'&&method==='POST') {
+   const b=await body(req);
+   if(!passwordOK(b.oldPassword)||!passwordOK(b.newPassword))fail(400,'Passwort: 15–128 Zeichen.');
+   await rate(env,'password:'+u.id,5,900);
+   const c=await first(env,'SELECT * FROM lt31_credentials WHERE user_id=?',u.id);
+   if(!same(await passwordHash(env,b.oldPassword,c.password_salt),c.password_hash))fail(401,'Bisheriges Passwort ungültig.');
+   const salt=secret(),hash=await passwordHash(env,b.newPassword,salt);
+   const result=await run(env,`UPDATE lt31_credentials SET password_hash=?,password_salt=?,version=version+1
+    WHERE user_id=? AND version=? AND activation_hash IS NULL`,hash,salt,u.id,c.version);
+   if(!result.meta.changes)fail(409,'Zugang zwischenzeitlich geändert. Bitte neu anmelden.');
+   await run(env,'DELETE FROM lt3_sessions WHERE user_id=?',u.id);
+   return reply({ok:true});
+  }
   if(path==='/v3/users'&&method==='POST') {
    requireStaff(u);const b=await body(req);
    if(!aliasOK(b.alias)||!['admin','teacher','parent','student'].includes(b.role))fail(400,'Ungültiges Profil.');
    if(u.role!=='admin'&&b.role!=='student')fail(403,'Nur Admins dürfen weitere Erwachsene anlegen.');
    if(await first(env,'SELECT id FROM lt3_users WHERE alias=?',b.alias))fail(409,'Pseudonym bereits vergeben.');
-   const code=secret(),id=uuid();await run(env,'INSERT INTO lt3_users(id,alias,role,credential_hash,created_at) VALUES(?,?,?,?,?)',id,b.alias,b.role,await digest(code),Date.now());
-   return reply({profile:{id,alias:b.alias,role:b.role},code},201);
+   const code=secret(),id=uuid(),expires=Date.now()+604800000;
+   await env.DB.batch([
+    statement(env,"INSERT INTO lt3_users(id,alias,role,credential_hash,created_at) VALUES(?,?,?,'',?)",id,b.alias,b.role,Date.now()),
+    statement(env,'INSERT INTO lt31_credentials(user_id,activation_hash,activation_expires) VALUES(?,?,?)',id,await digest(code),expires)
+   ]);
+   return reply({profile:{id,alias:b.alias,role:b.role},code,expires},201);
   }
   if(path==='/v3/users/access'&&method==='POST') {
    requireStaff(u);const b=await body(req), target=await first(env,'SELECT * FROM lt3_users WHERE id=?',String(b.id));
    if(!target)fail(404,'Profil nicht gefunden.');
    if(target.id===u.id||target.role==='admin'||(u.role!=='admin'&&target.role!=='student'))fail(403,'Dieses Profil kann hier nicht geändert werden.');
    if(!['disable','reset'].includes(b.action))fail(400,'Ungültige Aktion.');
-   const code=secret();await env.DB.batch([
-    statement(env,'UPDATE lt3_users SET disabled=?,credential_hash=? WHERE id=?',b.action==='disable'?1:0,await digest(code),target.id),
-    statement(env,'DELETE FROM lt3_sessions WHERE user_id=?',target.id)
-   ]);return reply(b.action==='reset'?{code}:{ok:true});
+   if(b.action==='disable'){
+    await env.DB.batch([statement(env,'UPDATE lt3_users SET disabled=1 WHERE id=?',target.id),statement(env,'DELETE FROM lt3_sessions WHERE user_id=?',target.id)]);
+    return reply({ok:true});
+   }
+   const code=secret(),expires=Date.now()+604800000;
+   await env.DB.batch(activationStatements(env,target,{hash:await digest(code),expires},u.id));
+   return reply({profile:profile(target),code,expires});
   }
   if(path==='/v3/lessons'&&method==='GET')return reply({lessons:(await rows(env,'SELECT * FROM lt3_lessons ORDER BY updated_at')).map(unpack)});
   if(path==='/v3/lessons'&&(method==='POST'||method==='PUT')) {
