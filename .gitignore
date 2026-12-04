@@ -1,0 +1,5 @@
+node_modules/
+tests/browser-result.png
+.dev.vars
+.env*
+.wrangler/
